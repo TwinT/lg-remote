@@ -27,10 +27,33 @@ component Tri inherits Path {
     fill: C.text;
 }
 
+// TouchArea que, mantenida apretada, repite `fire` (~400 ms de espera y después cada 130 ms).
+// La tele solo recibe pulsaciones sueltas: "mantener" es mandar muchas.
+component HoldArea inherits TouchArea {
+    in property <bool> repeats: true;
+    callback fire();
+    property <int> ticks;
+    pointer-event(e) => {
+        if e.kind == PointerEventKind.down { root.ticks = 0; }
+    }
+    clicked => {
+        if !root.repeats || root.ticks < 3 { root.fire(); }
+    }
+    Timer {
+        interval: 130ms;
+        running: root.pressed && root.repeats;
+        triggered => {
+            root.ticks += 1;
+            if root.ticks >= 3 { root.fire(); }
+        }
+    }
+}
+
 // Botón redondeado (píldora o círculo según el tamaño); admite un icono como hijo.
 component Pill inherits Rectangle {
     in property <string> label;
     in property <color> tint: C.surface;
+    in property <bool> repeats: false;
     callback clicked();
     background: ta.pressed ? C.pressed : root.tint;
     border-radius: min(root.width, root.height) / 2;
@@ -49,8 +72,9 @@ component Pill inherits Rectangle {
         horizontal-alignment: center;
         vertical-alignment: center;
     }
-    ta := TouchArea {
-        clicked => { root.clicked(); }
+    ta := HoldArea {
+        repeats: root.repeats;
+        fire => { root.clicked(); }
     }
 }
 
@@ -64,8 +88,8 @@ component Zone inherits Rectangle {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
     }
-    ta := TouchArea {
-        clicked => { root.clicked(); }
+    ta := HoldArea {
+        fire => { root.clicked(); }
     }
 }
 
@@ -202,7 +226,7 @@ component Rocker inherits Rectangle {
             text: "+"; color: C.text; font-size: 30px;
             horizontal-alignment: center; vertical-alignment: center;
         }
-        tu := TouchArea { clicked => { root.up(); } }
+        tu := HoldArea { fire => { root.up(); } }
     }
     Rectangle {
         y: root.height / 2; width: root.width; height: root.height / 2;
@@ -212,7 +236,7 @@ component Rocker inherits Rectangle {
             text: "-"; color: C.text; font-size: 30px;
             horizontal-alignment: center; vertical-alignment: center;
         }
-        td := TouchArea { clicked => { root.down(); } }
+        td := HoldArea { fire => { root.down(); } }
     }
 }
 
@@ -395,11 +419,13 @@ export component MainWindow inherits Window {
                         HorizontalLayout {
                             spacing: 10px;
                             Pill {
+                                repeats: true;
                                 clicked => { root.request("ssap://media.controls/rewind"); }
                                 Tri { width: 16px; height: 16px; rot: 270; }
                                 Tri { width: 16px; height: 16px; rot: 270; }
                             }
                             Pill {
+                                repeats: true;
                                 clicked => { root.request("ssap://media.controls/fastForward"); }
                                 Tri { width: 16px; height: 16px; rot: 90; }
                                 Tri { width: 16px; height: 16px; rot: 90; }

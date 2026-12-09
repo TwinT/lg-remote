@@ -1,13 +1,19 @@
 slint::include_modules!();
 
-use lg_core::{Item, Tv, discover, http_get, wake};
+use lg_core::{Item, Rejected, Tv, discover, http_get, wake};
 use serde_json::json;
 use slint::{ModelRc, VecModel, Weak};
-use std::{path::{Path, PathBuf}, time::Duration};
+use std::{path::{Path, PathBuf}, time::{Duration, Instant}};
 use tokio::{sync::mpsc, time::{sleep, timeout}};
 
 // ponytail: sensibilidad fija del cursor; hacerla configurable si hace falta
 const CURSOR_GAIN: i32 = 3;
+/// Un comando que esperó más que esto se descarta: mejor perderlo que ejecutarlo tarde y en tanda.
+const STALE: Duration = Duration::from_millis(800);
+/// Power espera más (puede llegar mientras todavía se está conectando)...
+const POWER_STALE: Duration = Duration::from_secs(8);
+/// ...pero se ignora si se tocó antes de terminar el anterior o enseguida: deshacía lo recién hecho.
+const POWER_COOLDOWN: Duration = Duration::from_secs(5);
 
 enum Cmd {
     Button(String),
@@ -18,6 +24,14 @@ enum Cmd {
     Scroll(i32),
     Click,
     Power,
+}
+
+fn expired(cmd: &Cmd, sent: Instant, now: Instant, last_power: Option<Instant>) -> bool {
+    let age = now.saturating_duration_since(sent);
+    match cmd {
+        Cmd::Power => age > POWER_STALE || last_power.is_some_and(|p| sent < p + POWER_COOLDOWN),
+        _ => age > STALE,
+    }
 }
 
 /// Lo que se recuerda de la tele: `tv.txt` = ip, key y MACs (separadas por coma), una por línea.
@@ -47,7 +61,7 @@ pub fn run(dir: PathBuf) {
     macro_rules! on {
         ($setter:ident, |$($a:ident),*| $cmd:expr) => {{
             let tx = tx.clone();
-            ui.$setter(move |$($a),*| { let _ = tx.send($cmd); });
+            ui.$setter(move |$($a),*| { let _ = tx.send((Instant::now(), $cmd)); });
         }};
     }
     on!(on_button, |n| Cmd::Button(n.into()));
@@ -66,25 +80,32 @@ pub fn run(dir: PathBuf) {
     ui.run().unwrap();
 }
 
-async fn worker(dir: PathBuf, mut rx: mpsc::UnboundedReceiver<Cmd>, ui: Weak<MainWindow>) {
+async fn worker(dir: PathBuf, mut rx: mpsc::UnboundedReceiver<(Instant, Cmd)>, ui: Weak<MainWindow>) {
     let status = |s: &str| {
         let s = s.to_string();
         let _ = ui.upgrade_in_event_loop(move |u| u.set_status(s.into()));
     };
     show_cached_lists(&dir, &ui); // entradas/apps ya vistas, antes de conectar
-    let mut tv = connect(&dir, &status, &ui).await;
+    let mut tv = connect(&dir, &status).await;
+    if let Some(t) = tv.as_mut() {
+        refresh_lists(t, &dir, &ui).await;
+    }
     status(if tv.is_some() { "Conectado" } else { "Sin conexion" });
-    let mut backlog: Option<Cmd> = None;
+    let mut backlog: Option<(Instant, Cmd)> = None;
+    let mut last_power: Option<Instant> = None;
     loop {
-        let cmd = match backlog.take() {
+        let (sent, cmd) = match backlog.take() {
             Some(c) => c,
             None => match rx.recv().await { Some(c) => c, None => break },
         };
+        if expired(&cmd, sent, Instant::now(), last_power) {
+            continue;
+        }
         // El arrastre del touchpad genera muchos Move: se suman los que ya esperan en cola.
         let cmd = if let Cmd::Move(mut dx, mut dy) = cmd {
             while let Ok(next) = rx.try_recv() {
                 match next {
-                    Cmd::Move(a, b) => { dx += a; dy += b; }
+                    (_, Cmd::Move(a, b)) => { dx += a; dy += b; }
                     other => { backlog = Some(other); break; }
                 }
             }
@@ -94,18 +115,24 @@ async fn worker(dir: PathBuf, mut rx: mpsc::UnboundedReceiver<Cmd>, ui: Weak<Mai
         };
         if matches!(cmd, Cmd::Power) {
             power(&dir, &mut tv, &status, &ui).await;
+            last_power = Some(Instant::now());
             continue;
         }
         for _ in 0..2 {
             if tv.is_none() {
-                tv = connect(&dir, &status, &ui).await;
+                tv = connect(&dir, &status).await;
             }
             let Some(t) = tv.as_mut() else { status("Sin conexion"); break };
-            if matches!(timeout(Duration::from_secs(3), exec(t, &cmd)).await, Ok(Ok(()))) {
-                status("Conectado");
-                break;
+            match timeout(Duration::from_secs(2), exec(t, &cmd)).await {
+                Ok(Ok(())) => status("Conectado"),
+                Ok(Err(e)) if e.is::<Rejected>() => status("La TV rechazo el comando"),
+                _ => {
+                    tv = None; // reintenta una vez con conexion nueva
+                    status("Sin conexion");
+                    continue;
+                }
             }
-            tv = None; // reintenta una vez con conexion nueva
+            break;
         }
     }
 }
@@ -123,14 +150,26 @@ async fn exec(t: &mut Tv, cmd: &Cmd) -> lg_core::Result<()> {
     }
 }
 
-/// Conectada => apagar. Si no responde (apagada) => Wake-on-LAN y esperar a que levante.
+/// Prendida => apagar. Apagada o inalcanzable => Wake-on-LAN y esperar a que levante.
 async fn power(dir: &Path, tv: &mut Option<Tv>, status: &impl Fn(&str), ui: &Weak<MainWindow>) {
-    if let Some(t) = tv.as_mut() {
-        let off = timeout(Duration::from_secs(3), t.request("ssap://system/turnOff", json!({}))).await;
-        if matches!(off, Ok(Ok(_))) {
-            *tv = None;
-            status("Apagada");
-            return;
+    status("Consultando TV...");
+    // Dos intentos: el primero puede caer en una conexion muerta.
+    for _ in 0..2 {
+        if tv.is_none() {
+            *tv = connect_saved(dir).await;
+        }
+        let Some(t) = tv.as_mut() else { break };
+        match timeout(Duration::from_secs(2), t.is_on()).await {
+            Ok(Ok(true)) => {
+                status("Apagando...");
+                // La tele suele cortar sin contestar: pase lo que pase NO se sigue a Wake-on-LAN.
+                let off = timeout(Duration::from_secs(3), t.turn_off()).await;
+                *tv = None;
+                status(if matches!(off, Ok(Err(ref e)) if e.is::<Rejected>()) { "La TV rechazo apagarse" } else { "Apagada" });
+                return;
+            }
+            Ok(Ok(false)) => break, // en standby
+            _ => *tv = None,
         }
     }
     *tv = None;
@@ -140,13 +179,14 @@ async fn power(dir: &Path, tv: &mut Option<Tv>, status: &impl Fn(&str), ui: &Wea
         return;
     }
     status("Encendiendo TV...");
-    // ponytail: ~16 s de espera fija; la TV tarda 10-25 s en abrir el puerto
+    // ponytail: ~16 intentos fijos; la TV tarda 10-25 s en abrir el puerto
     for i in 0..16 {
         if i % 4 == 0 {
             let _ = wake(&s.macs, &s.ip).await;
         }
         sleep(Duration::from_secs(1)).await;
-        if let Some(mut t) = connect_saved(dir).await {
+        let Some(mut t) = connect_saved(dir).await else { continue };
+        if matches!(timeout(Duration::from_secs(2), t.is_on()).await, Ok(Ok(true))) {
             refresh_lists(&mut t, dir, ui).await;
             *tv = Some(t);
             status("Conectado");
@@ -169,8 +209,8 @@ async fn connect_saved(dir: &Path) -> Option<Tv> {
 }
 
 /// Guardados primero (rápido); si fallan, SSDP y pairing (el usuario acepta en la TV).
-async fn connect(dir: &Path, status: &impl Fn(&str), ui: &Weak<MainWindow>) -> Option<Tv> {
-    let mut tv = match connect_saved(dir).await {
+async fn connect(dir: &Path, status: &impl Fn(&str)) -> Option<Tv> {
+    let tv = match connect_saved(dir).await {
         Some(tv) => tv,
         None => {
             status("Buscando TV...");
@@ -183,7 +223,6 @@ async fn connect(dir: &Path, status: &impl Fn(&str), ui: &Weak<MainWindow>) -> O
             tv
         }
     };
-    refresh_lists(&mut tv, dir, ui).await;
     Some(tv)
 }
 
@@ -292,6 +331,21 @@ mod tests {
     fn icon_path_uses_hash_and_file() {
         let p = icon_path(Path::new("/d"), "http://tv:3000/resources/abc123/icon.png");
         assert_eq!(p, Path::new("/d/icons/abc123_icon.png"));
+    }
+
+    #[test]
+    fn drops_stale_commands_and_repeated_power() {
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let click = Cmd::Click;
+        assert!(!expired(&click, t, at(100), None));
+        assert!(expired(&click, t, at(2000), None));
+        assert!(!expired(&Cmd::Power, t, at(6000), None));
+        assert!(expired(&Cmd::Power, t, at(9000), None));
+        // tocado mientras corría el power anterior, o enseguida después
+        assert!(expired(&Cmd::Power, at(500), at(1000), Some(at(1000))));
+        assert!(expired(&Cmd::Power, at(3000), at(3000), Some(at(1000))));
+        assert!(!expired(&Cmd::Power, at(7000), at(7000), Some(at(1000))));
     }
 
     #[test]

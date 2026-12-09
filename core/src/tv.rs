@@ -7,12 +7,31 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungsten
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-const PERMISSIONS: [&str; 13] = [
+const PERMISSIONS: [&str; 14] = [
     "LAUNCH", "CONTROL_AUDIO", "CONTROL_POWER", "CONTROL_INPUT_TEXT",
     "CONTROL_MOUSE_AND_KEYBOARD", "CONTROL_INPUT_TV", "READ_TV_CHANNEL_LIST", "CONTROL_DISPLAY",
     "READ_NETWORK_STATE", "CONTROL_INPUT_MEDIA_PLAYBACK",
-    "READ_INSTALLED_APPS", "READ_INPUT_DEVICE_LIST", "READ_RUNNING_APPS",
+    "READ_INSTALLED_APPS", "READ_INPUT_DEVICE_LIST", "READ_RUNNING_APPS", "READ_POWER_STATE",
 ];
+
+/// La tele contestó con un error: la conexión está viva, reconectar o reintentar no sirve.
+#[derive(Debug)]
+pub struct Rejected(String);
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Rejected {}
+
+/// `getPowerState` -> ¿prendida? En standby (Quick Start+) la tele sigue aceptando conexiones.
+fn powered_on(p: &Value) -> bool {
+    let has = |k: &str, words: &[&str]| p[k].as_str().is_some_and(|s| words.iter().any(|w| s.contains(w)));
+    !has("state", &["Active Standby", "Suspend", "Power Off"])
+        && !has("processing", &["Active Standby", "Suspend", "Power Off"])
+}
 
 /// Entrada o app de la tele (con la URL de su ícono, servido por la propia tele).
 #[derive(Clone, Debug, PartialEq)]
@@ -75,11 +94,24 @@ impl Tv {
             let m = self.recv().await?;
             if m["id"] == id {
                 if m["type"] == "error" {
-                    return Err(format!("{uri}: {}", m["error"]).into());
+                    return Err(Rejected(format!("{uri}: {}", m["error"])).into());
                 }
                 return Ok(m["payload"].clone());
             }
         }
+    }
+
+    /// Si la tele no deja consultar el estado, se asume prendida (contestó).
+    pub async fn is_on(&mut self) -> Result<bool> {
+        match self.request("ssap://com.webos.service.tvpower/power/getPowerState", json!({})).await {
+            Ok(p) => Ok(powered_on(&p)),
+            Err(e) if e.is::<Rejected>() => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn turn_off(&mut self) -> Result<()> {
+        self.request("ssap://system/turnOff", json!({})).await.map(drop)
     }
 
     /// MACs (wifi y cable) de la tele, para Wake-on-LAN.
@@ -184,6 +216,16 @@ pub async fn http_get(url: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_power_state() {
+        assert!(powered_on(&json!({"state": "Active"})));
+        assert!(powered_on(&json!({"state": "Screen Off"})));
+        assert!(powered_on(&json!({"state": "Active", "processing": "Request Screen Saver"})));
+        assert!(!powered_on(&json!({"state": "Active Standby"})));
+        assert!(!powered_on(&json!({"state": "Suspend"})));
+        assert!(!powered_on(&json!({"state": "Active", "processing": "Request Power Off"})));
+    }
 
     #[test]
     fn parses_items() {
